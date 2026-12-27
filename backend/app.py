@@ -1,285 +1,286 @@
-import json
-import base64
+"""FastAPI entry point for local game generation."""
+
 import asyncio
-from typing import Dict
-from fastapi import FastAPI, HTTPException
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse, JSONResponse
-from pydantic import BaseModel
+import base64
+import json
 import logging
+import os
+import time
+from collections import deque
+from contextlib import aclosing, asynccontextmanager, suppress
+from typing import Annotated
 
-from ai_engine import deepseek_engine
-from guard import code_guard
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import BaseModel, StringConstraints
 
-# 配置日志
-logging.basicConfig(level=logging.INFO)
+if __package__:
+    from . import ai_engine as engine
+    from .guard import code_guard
+else:
+    import ai_engine as engine
+    from guard import code_guard
+
+deepseek_engine = engine.deepseek_engine
 logger = logging.getLogger(__name__)
+Prompt = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1000)]
 
-app = FastAPI(title="AI Game Generator", version="1.0.0")
-
-# 配置 CORS
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
 
 class GameRequest(BaseModel):
-    prompt: str
+    prompt: Prompt
     stream: bool = True
 
+
 class GameResponse(BaseModel):
-    files: Dict[str, str]
-    message: str
+    files: dict[str, str]
+    message: str = "游戏生成完成"
 
-@app.get("/health")
-async def health_check():
-    """健康检查端点"""
-    return {"status": "healthy", "message": "AI Game Generator is running"}
 
-@app.get("/")
-async def root():
-    """根路径信息"""
-    return {
-        "message": "AI Game Generator API",
-        "version": "1.0.0",
-        "endpoints": {
-            "health": "/health",
-            "generate_game": "/generateGame (POST)",
-        }
-    }
+class RateLimiter:
+    """Per-process sliding window, keyed by the peer address (no forwarded headers)."""
 
-@app.post("/generateGame")
-async def generate_game(request: GameRequest):
-    """生成游戏的主接口，支持流式和非流式响应"""
-    
-    if not request.prompt.strip():
-        raise HTTPException(status_code=400, detail="游戏描述不能为空")
-    
-    # 检查请求长度
-    if len(request.prompt) > 1000:
-        raise HTTPException(status_code=400, detail="游戏描述过长，请控制在1000字符以内")
-    
-    logger.info(f"接收到游戏生成请求: {request.prompt}")
-    
-    if request.stream:
-        # 流式响应
-        return StreamingResponse(
-            stream_game_generation(request.prompt),
-            media_type="text/event-stream",
-            headers={
-                "Cache-Control": "no-cache",
-                "Connection": "keep-alive",
-                "Access-Control-Allow-Origin": "*",
-            }
-        )
-    else:
-        # 非流式响应
-        try:
-            files = await deepseek_engine.generate_game_sync(request.prompt)
-            
-            if not files:
-                raise HTTPException(status_code=500, detail="AI 未能生成有效的游戏代码")
-            
-            # 安全检查
-            decoded_files = {}
-            for filename, content in files.items():
-                decoded_files[filename] = content
-            
-            is_safe, safety_message = code_guard.check_game_files(decoded_files)
-            if not is_safe:
-                logger.warning(f"安全检查失败: {safety_message}")
-                raise HTTPException(status_code=400, detail=f"生成的代码存在安全风险: {safety_message}")
-            
-            # 转换为 base64
-            base64_files = {}
-            for filename, content in decoded_files.items():
-                base64_files[filename] = base64.b64encode(content.encode('utf-8')).decode('utf-8')
-            
-            return GameResponse(
-                files=base64_files,
-                message="游戏生成完成"
+    def __init__(self, limit: int, window: int):
+        self.limit = limit
+        self.window = window
+        self.history: dict[str, deque[float]] = {}
+
+    def reset(self):
+        self.history.clear()
+
+    def check(self, peer: str):
+        now = time.monotonic()
+        cutoff = now - self.window
+        if len(self.history) >= 4096 and peer not in self.history:
+            self.history = {k: v for k, v in self.history.items() if v[-1] > cutoff}
+            if len(self.history) >= 4096:
+                raise HTTPException(429, "请求过多，请稍后重试")
+        hits = self.history.setdefault(peer, deque())
+        while hits and hits[0] <= cutoff:
+            hits.popleft()
+        if len(hits) >= self.limit:
+            raise HTTPException(
+                429,
+                "请求过于频繁，请稍后重试",
+                headers={"Retry-After": str(max(1, int(hits[0] - cutoff) + 1))},
             )
-            
-        except Exception as e:
-            logger.error(f"非流式生成失败: {str(e)}")
-            raise HTTPException(status_code=500, detail=f"游戏生成失败: {str(e)}")
+        hits.append(now)
 
-@app.get("/generateGame")
-async def generate_game_stream_get(prompt: str, stream: str = "true"):
-    """流式生成游戏的GET接口，支持EventSource"""
-    
-    if not prompt.strip():
-        raise HTTPException(status_code=400, detail="游戏描述不能为空")
-    
-    # 检查请求长度
-    if len(prompt) > 1000:
-        raise HTTPException(status_code=400, detail="游戏描述过长，请控制在1000字符以内")
-    
-    logger.info(f"接收到流式游戏生成请求: {prompt}")
-    
-    # 流式响应
-    return StreamingResponse(
-        stream_game_generation(prompt),
-        media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "Connection": "keep-alive",
-            "Access-Control-Allow-Origin": "*",
-            "Access-Control-Allow-Headers": "*",
-        }
+
+def _env_text(name: str, default: str) -> str:
+    return os.getenv(name, "").strip() or default
+
+
+def _env_int(name: str, default: int, minimum: int = 1) -> int:
+    return max(minimum, int(_env_text(name, str(default))))
+
+
+def allowed_origins() -> list[str]:
+    port = _env_text("FRONTEND_PORT", "5173")
+    default = f"http://localhost:{port},http://127.0.0.1:{port}"
+    return [
+        s.strip().rstrip("/")
+        for s in _env_text("ALLOWED_ORIGINS", default).split(",")
+        if s.strip().startswith(("http://", "https://"))
+    ]
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    app.state.limiter.reset()
+    try:
+        yield
+    finally:
+        await deepseek_engine.close()
+
+
+def _public_error(exc: Exception) -> HTTPException:
+    if isinstance(exc, engine.ConfigurationError):
+        return HTTPException(503, "生成服务尚未配置")
+    if isinstance(exc, engine.ValidationError):
+        return HTTPException(400, "生成文件格式、文件名或大小无效")
+    if isinstance(exc, engine.GenerationError):
+        return HTTPException(502, "生成服务暂时不可用，请稍后重试")
+    logger.error("生成失败 (%s)", type(exc).__name__)
+    return HTTPException(500, "游戏生成失败")
+
+
+def _checked_files(files: dict, *, encoded: bool) -> dict[str, str]:
+    if encoded:
+        if not isinstance(files, dict) or len(files) > engine.MAX_FILES:
+            raise engine.ValidationError("文件集无效")
+        decoded = {}
+        for name, value in files.items():
+            if not isinstance(value, str) or len(value) > 4 * ((engine.MAX_FILE_BYTES + 2) // 3):
+                raise engine.ValidationError("文件编码无效")
+            try:
+                decoded[name] = base64.b64decode(value, validate=True).decode("utf-8")
+            except ValueError:
+                raise engine.ValidationError("文件编码无效") from None
+        files = decoded
+    engine.validate_files(files)
+    safe, reason = code_guard.check_game_files(files)
+    if not safe:
+        raise HTTPException(400, f"生成的代码未通过安全检查：{reason}")
+    return engine.encode_files(files)
+
+
+def _event(kind: str, **fields) -> str:
+    # EventSource.onmessage requires the default event name. The JSON type is the discriminator.
+    return "data: " + json.dumps({"type": kind, **fields}, ensure_ascii=False) + "\n\n"
+
+
+async def _chunks(request: Request, prompt: str):
+    """Cancel a pending SDK read even when no more tokens are arriving."""
+    async with aclosing(deepseek_engine.generate_game_stream(prompt)) as stream:
+        while not await request.is_disconnected():
+            pending = asyncio.create_task(anext(stream))
+            try:
+                while not pending.done():
+                    await asyncio.wait({pending}, timeout=0.5)
+                    if await request.is_disconnected():
+                        return
+                yield pending.result()
+            except StopAsyncIteration:
+                return
+            finally:
+                if not pending.done():
+                    pending.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await pending
+                elif not pending.cancelled():
+                    # A disconnect can win the race with a failed upstream read.
+                    pending.exception()
+
+
+async def stream_game_generation(prompt: str, request: Request):
+    try:
+        if await request.is_disconnected():
+            return
+        yield _event("progress", message="正在连接生成服务", length=0)
+        async with request.app.state.slots, aclosing(_chunks(request, prompt)) as chunks:
+            async for chunk in chunks:
+                kind = chunk.get("type")
+                if kind == "progress":
+                    yield _event(
+                        "progress", message="正在生成游戏", length=int(chunk.get("accumulated", 0))
+                    )
+                elif kind == "complete":
+                    files = await asyncio.to_thread(
+                        _checked_files, chunk.get("files"), encoded=True
+                    )
+                    break
+                elif kind != "file":
+                    raise engine.GenerationError()
+                # Only the final manifest is authoritative.
+            else:
+                if await request.is_disconnected():
+                    return
+                raise engine.GenerationError()
+        for name, content in files.items():
+            if await request.is_disconnected():
+                return
+            yield _event("file", name=name, content=content)
+        if not await request.is_disconnected():
+            yield _event("complete", files=files, fileCount=len(files), message="游戏生成完成")
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        if not await request.is_disconnected():
+            error = exc if isinstance(exc, HTTPException) else _public_error(exc)
+            yield _event("error", message=error.detail, code=error.status_code)
+
+
+async def _generate(request: Request, prompt: str, stream: bool):
+    origin = request.headers.get("origin")
+    if (origin is not None and origin not in request.app.state.origins) or (
+        origin is None and request.headers.get("sec-fetch-site") == "cross-site"
+    ):
+        raise HTTPException(403, "不允许的请求来源")
+    request.app.state.limiter.check(request.client.host if request.client else "unknown")
+    # Never log prompt text or the query string, even on validation errors.
+    logger.info("生成请求，长度 %d，流式 %s", len(prompt), stream)
+    if stream:
+        return StreamingResponse(
+            stream_game_generation(prompt, request),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+        )
+    try:
+        async with request.app.state.slots:
+            files = await deepseek_engine.generate_game_sync(prompt)
+            checked = await asyncio.to_thread(_checked_files, files, encoded=False)
+            return GameResponse(files=checked)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise _public_error(exc) from None
+
+
+def create_app() -> FastAPI:
+    api = FastAPI(title="AI Game Generator", lifespan=lifespan)
+    api.state.origins = allowed_origins()
+    api.state.limiter = RateLimiter(
+        _env_int("RATE_LIMIT_REQUESTS", 10),
+        _env_int("RATE_LIMIT_WINDOW_SECONDS", 60),
+    )
+    api.state.slots = asyncio.Semaphore(_env_int("MAX_CONCURRENT_GENERATIONS", 3))
+    api.add_middleware(
+        CORSMiddleware,
+        allow_origins=api.state.origins,
+        allow_credentials=False,
+        allow_methods=["GET", "POST"],
+        allow_headers=["Content-Type"],
     )
 
-async def stream_game_generation(prompt: str):
-    """流式生成游戏的生成器函数"""
-    try:
-        # 发送开始事件
-        start_data = json.dumps({'type': 'start', 'message': '开始生成游戏...'})
-        yield f"data: {start_data}\n\n"
-        
-        sent_files = set()  # 跟踪已发送的文件，避免重复
-        
-        async for chunk in deepseek_engine.generate_game_stream(prompt):
-            chunk_type = chunk.get("type")
-            
-            if chunk_type == "progress":
-                # 发送进度更新
-                progress_data = json.dumps({
-                    'type': 'progress',
-                    'message': chunk.get('text', '正在生成...'),
-                    'length': chunk.get('accumulated', 0)
-                })
-                yield f"data: {progress_data}\n\n"
-                
-            elif chunk_type == "file":
-                # 处理文件数据
-                filename = chunk.get("name")
-                content_b64 = chunk.get("content")
-                
-                if filename and content_b64 and filename not in sent_files:
-                    try:
-                        # 解码内容进行安全检查
-                        content = base64.b64decode(content_b64).decode('utf-8')
-                        
-                        # 单文件安全检查
-                        if filename.endswith(('.html', '.htm')):
-                            is_safe, message = code_guard.check_html_code(content)
-                        elif filename.endswith('.js'):
-                            is_safe, message = code_guard.check_javascript_code(content)
-                        else:
-                            is_safe, message = True, "文件类型安全"
-                        
-                        if is_safe:
-                            file_data = json.dumps({
-                                'type': 'file',
-                                'name': filename,
-                                'content': content_b64
-                            })
-                            yield f"data: {file_data}\n\n"
-                            sent_files.add(filename)
-                        else:
-                            logger.warning(f"文件 {filename} 安全检查失败: {message}")
-                            warning_data = json.dumps({
-                                'type': 'warning',
-                                'message': f'文件 {filename} 存在安全风险，已跳过'
-                            })
-                            yield f"data: {warning_data}\n\n"
-                            
-                    except Exception as e:
-                        logger.error(f"处理文件 {filename} 时出错: {str(e)}")
-                        error_data = json.dumps({
-                            'type': 'warning',
-                            'message': f'处理文件 {filename} 时出错'
-                        })
-                        yield f"data: {error_data}\n\n"
-                        
-            elif chunk_type == "complete":
-                # 最终完成检查
-                files = chunk.get("files", {})
-                if files:
-                    # 解码所有文件进行最终安全检查
-                    decoded_files = {}
-                    for filename, content_b64 in files.items():
-                        try:
-                            content = base64.b64decode(content_b64).decode('utf-8')
-                            decoded_files[filename] = content
-                        except Exception as e:
-                            logger.error(f"解码文件 {filename} 失败: {str(e)}")
-                            continue
-                    
-                    if decoded_files:
-                        is_safe, safety_message = code_guard.check_game_files(decoded_files)
-                        if is_safe:
-                            # 发送未发送的文件
-                            for filename, content_b64 in files.items():
-                                if filename not in sent_files:
-                                    file_data = json.dumps({
-                                        'type': 'file',
-                                        'name': filename,
-                                        'content': content_b64
-                                    })
-                                    yield f"data: {file_data}\n\n"
-                            
-                            complete_data = json.dumps({
-                                'type': 'complete',
-                                'message': chunk.get('message', '游戏生成完成'),
-                                'fileCount': len(files)
-                            })
-                            yield f"data: {complete_data}\n\n"
-                        else:
-                            error_data = json.dumps({
-                                'type': 'error',
-                                'message': f'生成的代码存在安全风险: {safety_message}'
-                            })
-                            yield f"data: {error_data}\n\n"
-                    else:
-                        error_data = json.dumps({
-                            'type': 'error',
-                            'message': '未能生成有效的游戏文件'
-                        })
-                        yield f"data: {error_data}\n\n"
-                else:
-                    error_data = json.dumps({
-                        'type': 'error',
-                        'message': '生成过程中未收到文件内容'
-                    })
-                    yield f"data: {error_data}\n\n"
-                break
-                
-            elif chunk_type == "error":
-                error_data = json.dumps({
-                    'type': 'error',
-                    'message': chunk.get('message', '生成过程中发生错误')
-                })
-                yield f"data: {error_data}\n\n"
-                break
-                
-        # 发送结束事件
-        end_data = json.dumps({'type': 'end'})
-        yield f"data: {end_data}\n\n"
-        
-    except Exception as e:
-        logger.error(f"流式生成过程中发生错误: {str(e)}")
-        error_data = json.dumps({
-            'type': 'error',
-            'message': f'生成过程中发生错误: {str(e)}'
-        })
-        yield f"data: {error_data}\n\n"
-        end_data = json.dumps({'type': 'end'})
-        yield f"data: {end_data}\n\n"
+    @api.exception_handler(RequestValidationError)
+    async def invalid_request(request: Request, exc: RequestValidationError):
+        return JSONResponse({"detail": "请求参数无效，游戏描述须为 1 到 1000 个字符"}, 422)
 
-@app.on_event("startup")
-async def startup_event():
-    """应用启动事件"""
-    logger.info("AI Game Generator 正在启动...")
+    @api.get("/health")
+    async def health_check():
+        ready = deepseek_engine.configured
+        return {"status": "healthy" if ready else "degraded", "configured": ready}
 
-@app.on_event("shutdown")
-async def shutdown_event():
-    """应用关闭事件"""
-    logger.info("AI Game Generator 正在关闭...")
+    @api.get("/")
+    async def root():
+        return {"message": "AI Game Generator API", "docs": "/docs"}
+
+    @api.post("/api/generate", response_model=GameResponse)
+    async def generate(request: Request, body: GameRequest):
+        return await _generate(request, body.prompt, False)
+
+    @api.post("/api/generate/stream")
+    async def generate_stream(request: Request, body: GameRequest):
+        return await _generate(request, body.prompt, True)
+
+    @api.post("/generateGame", deprecated=True)
+    async def generate_legacy(request: Request, body: GameRequest):
+        return await _generate(request, body.prompt, body.stream)
+
+    @api.get("/generateGame", deprecated=True)
+    async def generate_get(
+        request: Request, prompt: Annotated[Prompt, Query()], stream: bool = True
+    ):
+        return await _generate(request, prompt, stream)
+
+    return api
+
+
+app = create_app()
+
+
+def main():
+    import uvicorn
+
+    uvicorn.run(
+        app,
+        host=_env_text("BACKEND_HOST", "127.0.0.1"),
+        port=_env_int("BACKEND_PORT", 8000),
+        access_log=False,
+    )
+
 
 if __name__ == "__main__":
-    import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8000, reload=True) 
+    main()
