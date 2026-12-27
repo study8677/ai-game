@@ -4,7 +4,7 @@
     <header class="header">
       <div class="container">
         <h1 class="title">🎮 AI Game Generator</h1>
-        <p class="subtitle">用自然语言描述，30秒生成可玩的HTML5游戏</p>
+        <p class="subtitle">用自然语言描述，生成可玩的 HTML5 游戏</p>
       </div>
     </header>
 
@@ -15,7 +15,7 @@
         <div class="input-section">
           <div class="input-group">
             <label for="gamePrompt" class="input-label">
-              描述您想要的游戏
+              描述您想要的游戏（{{ gamePrompt.length }}/1000）
             </label>
             <textarea
               id="gamePrompt"
@@ -23,20 +23,25 @@
               class="game-input"
               placeholder="例如：制作一个简单的贪吃蛇游戏，用方向键控制蛇移动，吃到食物会变长，撞墙或撞到自己就失败..."
               rows="4"
+              maxlength="1000"
               :disabled="isGenerating"
             ></textarea>
           </div>
-          
+
           <div class="controls">
-            <button 
-              @click="generateGame" 
+            <button
+              @click="generateGame"
               class="generate-btn"
               :disabled="!gamePrompt.trim() || isGenerating"
             >
               <span v-if="isGenerating" class="loading-spinner"></span>
               {{ isGenerating ? '生成中...' : '🚀 生成游戏' }}
             </button>
-            
+
+            <button v-if="isGenerating" class="clear-btn stop-btn" @click="stopGeneration">
+              停止生成
+            </button>
+
             <div class="options">
               <label class="checkbox-label">
                 <input type="checkbox" v-model="streamMode" :disabled="isGenerating">
@@ -55,33 +60,27 @@
               <div class="progress-fill" :style="{ width: progressPercent + '%' }"></div>
             </div>
           </div>
-          
-          <div class="logs">
-            <div 
-              v-for="(log, index) in generationLogs" 
+
+          <div ref="logsContainer" class="logs">
+            <div
+              v-for="(log, index) in generationLogs"
               :key="index"
               class="log-item"
               :class="log.type"
             >
-              <span class="log-time">{{ formatTime(log.time) }}</span>
+              <span class="log-time">{{ log.time.toLocaleTimeString() }}</span>
               <span class="log-message">{{ log.message }}</span>
             </div>
           </div>
         </div>
 
         <!-- 结果显示区域 -->
-        <div v-if="gameFiles && Object.keys(gameFiles).length > 0" class="result-section">
+        <div v-if="previewHtml" class="result-section">
           <div class="result-header">
             <h3>🎉 游戏生成完成！</h3>
             <div class="result-actions">
               <button @click="downloadGame" class="download-btn">
                 📦 下载游戏文件
-              </button>
-              <button @click="openGameInNewWindow" class="test-btn">
-                🎮 新窗口测试
-              </button>
-              <button @click="showHtmlContent" class="debug-btn">
-                🔍 查看HTML
               </button>
               <button @click="clearResult" class="clear-btn">
                 🗑️ 清除结果
@@ -89,46 +88,36 @@
             </div>
           </div>
 
-          <!-- 游戏预览和代码查看 -->
-          <div class="game-display">
-            <!-- 预览区域 -->
-            <div class="preview-section">
-              <h4>游戏预览</h4>
-              <div class="game-frame">
-                <div v-if="!gameHtml" class="preview-placeholder">
-                  🎮 游戏预览将在这里显示
-                </div>
-                <iframe
-                  v-else
-                  ref="gameIframe"
-                  :srcdoc="gameHtml"
-                  sandbox="allow-scripts allow-same-origin allow-modals allow-popups"
-                  class="game-iframe"
-                  frameborder="0"
-                  @load="onIframeLoad"
-                  @error="onIframeError"
-                ></iframe>
-              </div>
+          <div class="file-tabs">
+            <button class="file-tab preview-tab" :class="{ active: !showCode }" @click="showCode = false">
+              游戏预览
+            </button>
+            <button class="file-tab code-tab" :class="{ active: showCode }" @click="showCode = true">
+              查看代码
+            </button>
+          </div>
+          <div v-if="!showCode" class="game-frame">
+            <iframe
+              sandbox="allow-scripts"
+              referrerpolicy="no-referrer"
+              :srcdoc="previewHtml"
+              class="game-iframe"
+              title="游戏预览"
+            ></iframe>
+          </div>
+          <div v-else class="code-section">
+            <div class="file-tabs">
+              <button
+                v-for="name in Object.keys(gameFiles)"
+                :key="name"
+                @click="activeFile = name"
+                class="file-tab"
+                :class="{ active: activeFile === name }"
+              >
+                {{ name }}
+              </button>
             </div>
-
-            <!-- 代码查看区域 -->
-            <div class="code-section">
-              <div class="file-tabs">
-                <button
-                  v-for="(content, filename) in gameFiles"
-                  :key="filename"
-                  @click="activeFile = filename"
-                  class="file-tab"
-                  :class="{ active: activeFile === filename }"
-                >
-                  {{ filename }}
-                </button>
-              </div>
-              
-              <div class="code-editor">
-                <div ref="monacoEditor" class="monaco-container"></div>
-              </div>
-            </div>
+            <CodeViewer :filename="activeFile" :content="gameFiles[activeFile]" />
           </div>
         </div>
 
@@ -145,433 +134,149 @@
   </div>
 </template>
 
-<script>
-import * as monaco from 'monaco-editor'
+<script setup>
+import { computed, nextTick, onBeforeUnmount, ref, shallowRef } from 'vue'
 import JSZip from 'jszip'
+import CodeViewer from './CodeViewer.vue'
+import {
+  MAX_FILES, buildGameZip, buildSafePreviewHtml, decodeGameFiles, htmlEntry, readSseEvents, sanitizeFilename
+} from './utils/gameUtils.js'
 
-export default {
-  name: 'App',
-  data() {
-    return {
-      gamePrompt: '',
-      isGenerating: false,
-      streamMode: true,
-      gameFiles: {},
-      activeFile: '',
-      gameHtml: '',
-      generationLogs: [],
-      progressPercent: 0,
-      errorMessage: '',
-      monacoInstance: null,
-      eventSource: null
+const gamePrompt = ref('')
+const streamMode = ref(true)
+const currentRequest = shallowRef(null)
+const isGenerating = computed(() => currentRequest.value !== null)
+const gameFiles = shallowRef({})
+const activeFile = ref('')
+const previewHtml = ref('')
+const showCode = ref(false)
+const generationLogs = ref([])
+const logsContainer = ref(null)
+const progressPercent = ref(0)
+const errorMessage = ref('')
+
+function addLog(message, type = 'info') {
+  generationLogs.value.push({ time: new Date(), message, type })
+  if (generationLogs.value.length > 100) generationLogs.value.shift()
+  nextTick(() => {
+    const logs = logsContainer.value
+    if (logs) logs.scrollTop = logs.scrollHeight
+  })
+}
+
+function abortRequest() {
+  currentRequest.value?.abort()
+  currentRequest.value = null
+}
+
+onBeforeUnmount(abortRequest)
+
+function clearResult() {
+  abortRequest()
+  gameFiles.value = {}
+  activeFile.value = ''
+  previewHtml.value = ''
+  showCode.value = false
+  generationLogs.value = []
+  progressPercent.value = 0
+  errorMessage.value = ''
+}
+
+function stopGeneration() {
+  abortRequest()
+  progressPercent.value = 0
+  addLog('已停止生成', 'warning')
+}
+
+async function receiveStream(body, signal) {
+  const pending = new Map()
+  for await (const event of readSseEvents(body, signal)) {
+    if (signal.aborted) return
+    switch (event.type) {
+      case 'progress':
+        progressPercent.value = Math.min((event.length || 0) / 50, 90)
+        addLog(event.message)
+        break
+      case 'file':
+        if (!sanitizeFilename(event.name) || pending.has(event.name) || pending.size >= MAX_FILES) {
+          throw new Error('游戏文件名无效或重复')
+        }
+        pending.set(event.name, event.content)
+        addLog(`收到文件 ${event.name}`)
+        break
+      case 'complete': {
+        // Phase 1 sends the checked manifest. Older streams only sent fileCount.
+        const files = event.files === undefined ? Object.fromEntries(pending) : event.files
+        if (event.fileCount !== undefined && event.fileCount !== Object.keys(files || {}).length) {
+          throw new Error('收到的游戏文件数量不符')
+        }
+        return { files, message: event.message }
+      }
+      case 'error':
+        throw new Error(event.message || '生成服务返回错误')
     }
-  },
-  mounted() {
-    this.initMonaco()
-  },
-  beforeUnmount() {
-    if (this.eventSource) {
-      this.eventSource.close()
+  }
+  if (!signal.aborted) throw new Error('生成连接提前中断，请重试')
+}
+
+async function generateGame() {
+  const prompt = gamePrompt.value.trim()
+  if (!prompt) return
+  clearResult()
+  const request = new AbortController()
+  currentRequest.value = request
+  const stream = streamMode.value
+  addLog('开始生成游戏…')
+  try {
+    const base = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '')
+    const response = await fetch(base + (stream ? '/api/generate/stream' : '/api/generate'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ prompt, stream }),
+      signal: request.signal
+    })
+    if (request.signal.aborted) return
+    if (!response.ok) {
+      const error = await response.json().catch(() => null)
+      throw new Error(error?.detail || `请求失败 (HTTP ${response.status})`)
     }
-    if (this.monacoInstance) {
-      this.monacoInstance.dispose()
+    const result = stream
+      ? await receiveStream(response.body, request.signal)
+      : await response.json().catch(() => { throw new Error('生成服务返回的 JSON 无效') })
+    if (currentRequest.value !== request) return
+    const files = decodeGameFiles(result?.files)
+    const html = buildSafePreviewHtml(files)
+    gameFiles.value = files
+    activeFile.value = htmlEntry(files)
+    previewHtml.value = html
+    progressPercent.value = 100
+    addLog(result.message || '游戏生成完成', 'success')
+  } catch (error) {
+    if (currentRequest.value !== request) return
+    errorMessage.value = error instanceof TypeError ? '网络请求失败，请检查连接后重试' : error.message
+    addLog(errorMessage.value, 'error')
+  } finally {
+    if (currentRequest.value === request) currentRequest.value = null
+  }
+}
+
+async function downloadGame() {
+  const files = gameFiles.value
+  try {
+    const blob = await buildGameZip(files, JSZip)
+    if (files !== gameFiles.value) return
+    const url = URL.createObjectURL(blob)
+    try {
+      const link = document.createElement('a')
+      link.href = url
+      link.download = 'ai-generated-game.zip'
+      link.click()
+      addLog('已开始下载游戏文件', 'success')
+    } finally {
+      setTimeout(() => URL.revokeObjectURL(url), 1000)
     }
-  },
-  watch: {
-    activeFile(newFile) {
-      if (newFile && this.gameFiles[newFile] && this.monacoInstance) {
-        this.updateEditorContent()
-      }
-    }
-  },
-  methods: {
-    async generateGame() {
-      if (!this.gamePrompt.trim()) return
-      
-      this.isGenerating = true
-      this.generationLogs = []
-      this.progressPercent = 0
-      this.errorMessage = ''
-      this.gameFiles = {}
-      this.gameHtml = ''
-      
-      this.addLog('开始生成游戏...', 'info')
-      
-      try {
-        if (this.streamMode) {
-          await this.generateGameStream()
-        } else {
-          await this.generateGameSync()
-        }
-      } catch (error) {
-        console.error('生成失败:', error)
-        this.errorMessage = '游戏生成失败: ' + error.message
-        this.addLog('生成失败: ' + error.message, 'error')
-      } finally {
-        this.isGenerating = false
-      }
-    },
-    
-    async generateGameStream() {
-      const apiUrl = 'http://localhost:8000/generateGame'
-      
-      this.eventSource = new EventSource(`${apiUrl}?` + new URLSearchParams({
-        prompt: this.gamePrompt,
-        stream: 'true'
-      }))
-      
-      return new Promise((resolve, reject) => {
-        this.eventSource.onmessage = (event) => {
-          try {
-            const data = JSON.parse(event.data)
-            this.handleStreamData(data)
-            
-            if (data.type === 'complete' || data.type === 'end') {
-              this.eventSource.close()
-              this.eventSource = null
-              resolve()
-            } else if (data.type === 'error') {
-              this.eventSource.close()
-              this.eventSource = null
-              reject(new Error(data.message || '未知错误'))
-            }
-          } catch (error) {
-            console.error('解析流数据错误:', error)
-          }
-        }
-        
-        this.eventSource.onerror = (error) => {
-          console.error('EventSource错误:', error)
-          this.eventSource.close()
-          this.eventSource = null
-          reject(new Error('连接中断，请重试'))
-        }
-      })
-    },
-    
-    async generateGameSync() {
-      const response = await fetch('http://localhost:8000/generateGame', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          prompt: this.gamePrompt,
-          stream: false
-        })
-      })
-      
-      if (!response.ok) {
-        const error = await response.json()
-        throw new Error(error.detail || '请求失败')
-      }
-      
-      const result = await response.json()
-      this.progressPercent = 100
-      this.addLog('游戏生成完成！', 'success')
-      this.processGameFiles(result.files)
-    },
-    
-    handleStreamData(data) {
-      switch (data.type) {
-        case 'start':
-          this.addLog(data.message, 'info')
-          break
-          
-        case 'progress':
-          this.addLog(data.message, 'info')
-          this.progressPercent = Math.min((data.length || 0) / 50, 90)
-          break
-          
-        case 'file':
-          this.addLog(`收到文件: ${data.name}`, 'success')
-          if (!this.gameFiles[data.name]) {
-            this.gameFiles[data.name] = atob(data.content)
-            if (!this.activeFile) {
-              this.activeFile = data.name
-            }
-          }
-          break
-          
-        case 'complete':
-          this.progressPercent = 100
-          this.addLog(data.message || '游戏生成完成！', 'success')
-          if (data.files) {
-            this.processGameFiles(data.files)
-          }
-          break
-          
-        case 'warning':
-          this.addLog(data.message, 'warning')
-          break
-          
-        case 'error':
-          this.addLog(data.message, 'error')
-          this.errorMessage = data.message
-          break
-      }
-    },
-    
-    processGameFiles(files) {
-      console.log('=== 开始处理游戏文件 ===')
-      console.log('接收到的files对象:', files)
-      
-      // 解码Base64文件内容
-      for (const [filename, content] of Object.entries(files)) {
-        console.log(`处理文件: ${filename}, base64长度: ${content.length}`)
-        try {
-          this.gameFiles[filename] = atob(content)
-          console.log(`解码后文件 ${filename} 内容长度: ${this.gameFiles[filename].length}`)
-          console.log(`文件 ${filename} 前100字符:`, this.gameFiles[filename].substring(0, 100))
-        } catch (error) {
-          console.error(`解码文件 ${filename} 失败:`, error)
-        }
-      }
-      
-      console.log('最终的gameFiles:', Object.keys(this.gameFiles))
-      
-      // 设置默认活动文件
-      if (!this.activeFile && Object.keys(this.gameFiles).length > 0) {
-        this.activeFile = Object.keys(this.gameFiles).find(name => 
-          name.endsWith('.html') || name.endsWith('.htm')
-        ) || Object.keys(this.gameFiles)[0]
-        console.log('设置活动文件:', this.activeFile)
-      }
-      
-      // 创建游戏预览URL
-      this.createGamePreview()
-      
-      // 更新Monaco编辑器内容
-      this.$nextTick(() => {
-        this.updateEditorContent()
-      })
-    },
-    
-    createGamePreview() {
-      console.log('=== 开始创建游戏预览 ===')
-      console.log('当前gameFiles:', Object.keys(this.gameFiles))
-      
-      // 找到HTML文件
-      const htmlFile = Object.keys(this.gameFiles).find(name => 
-        name.endsWith('.html') || name.endsWith('.htm')
-      )
-      
-      console.log('找到的HTML文件:', htmlFile)
-      
-      if (!htmlFile) {
-        console.error('未找到HTML文件')
-        this.addLog('未找到HTML文件，无法预览游戏', 'error')
-        return
-      }
-      
-      let htmlContent = this.gameFiles[htmlFile]
-      console.log('原始HTML内容长度:', htmlContent.length)
-      console.log('原始HTML内容前500字符:', htmlContent.substring(0, 500))
-      
-      if (!htmlContent || htmlContent.length < 10) {
-        console.error('HTML内容为空或过短')
-        this.addLog('HTML内容无效，无法预览游戏', 'error')
-        return
-      }
-      
-      // 简单处理：确保基本的HTML结构
-      if (!htmlContent.includes('<!DOCTYPE html')) {
-        htmlContent = '<!DOCTYPE html>\n' + htmlContent
-      }
-      
-      if (!htmlContent.includes('<html')) {
-        htmlContent = htmlContent.replace('<!DOCTYPE html>', '<!DOCTYPE html>\n<html lang="zh-CN">')
-        htmlContent += '\n</html>'
-      }
-      
-      if (!htmlContent.includes('<head')) {
-        htmlContent = htmlContent.replace('<html', '<html>\n<head>\n<meta charset="UTF-8">\n<title>游戏</title>\n</head>')
-      }
-      
-      if (!htmlContent.includes('charset=')) {
-        htmlContent = htmlContent.replace('<head>', '<head>\n<meta charset="UTF-8">')
-      }
-      
-      console.log('处理后的HTML内容长度:', htmlContent.length)
-      console.log('处理后的HTML内容前800字符:', htmlContent.substring(0, 800))
-      
-      try {
-        // 直接设置HTML内容
-        this.gameHtml = htmlContent
-        console.log('设置游戏HTML内容成功')
-        
-        // 添加日志
-        this.addLog('游戏预览已生成', 'success')
-        
-        // Vue会自动更新iframe的srcdoc属性
-        this.$nextTick(() => {
-          console.log('iframe内容已更新')
-        })
-        
-      } catch (error) {
-        console.error('设置游戏HTML失败:', error)
-        this.addLog(`设置游戏HTML失败: ${error.message}`, 'error')
-      }
-    },
-    
-    initMonaco() {
-      this.$nextTick(() => {
-        if (this.$refs.monacoEditor) {
-          this.monacoInstance = monaco.editor.create(this.$refs.monacoEditor, {
-            value: '// 请选择一个文件查看代码',
-            language: 'html',
-            theme: 'vs-dark',
-            readOnly: true,
-            automaticLayout: true,
-            fontSize: 14,
-            lineNumbers: 'on',
-            wordWrap: 'on'
-          })
-        }
-      })
-    },
-    
-    updateEditorContent() {
-      if (this.monacoInstance && this.activeFile && this.gameFiles[this.activeFile]) {
-        const content = this.gameFiles[this.activeFile]
-        const language = this.getLanguageForFile(this.activeFile)
-        
-        const model = monaco.editor.createModel(content, language)
-        this.monacoInstance.setModel(model)
-      }
-    },
-    
-    getLanguageForFile(filename) {
-      if (filename.endsWith('.html') || filename.endsWith('.htm')) return 'html'
-      if (filename.endsWith('.css')) return 'css'
-      if (filename.endsWith('.js')) return 'javascript'
-      return 'text'
-    },
-    
-    async downloadGame() {
-      if (!this.gameFiles || Object.keys(this.gameFiles).length === 0) return
-      
-      const zip = new JSZip()
-      
-      // 添加所有文件到ZIP
-      for (const [filename, content] of Object.entries(this.gameFiles)) {
-        zip.file(filename, content)
-      }
-      
-      // 添加README
-      const indexFileName = 'index' + '.' + 'html'
-      const readme = `# AI Generated Game
-
-这是由AI游戏生成器创建的游戏。
-
-## 游戏描述
-${this.gamePrompt}
-
-## 运行方式
-直接在浏览器中打开 ${indexFileName} 文件即可开始游戏。
-
-## 文件说明
-${Object.keys(this.gameFiles).map(name => `- ${name}`).join('\n')}
-
-生成时间: ${new Date().toLocaleString()}
-`
-      
-      zip.file('README.md', readme)
-      
-      // 生成并下载ZIP文件
-      const content = await zip.generateAsync({ type: 'blob' })
-      const url = URL.createObjectURL(content)
-      const a = document.createElement('a')
-      a.href = url
-      a.download = 'ai-generated-game.zip'
-      document.body.appendChild(a)
-      a.click()
-      document.body.removeChild(a)
-      URL.revokeObjectURL(url)
-      
-      this.addLog('游戏文件已下载', 'success')
-    },
-    
-    clearResult() {
-      this.gameFiles = {}
-      this.activeFile = ''
-      this.gameHtml = ''
-      this.generationLogs = []
-      this.progressPercent = 0
-      this.errorMessage = ''
-      
-      if (this.monacoInstance) {
-        const model = monaco.editor.createModel('// 请选择一个文件查看代码', 'html')
-        this.monacoInstance.setModel(model)
-      }
-    },
-    
-    addLog(message, type = 'info') {
-      this.generationLogs.push({
-        time: new Date(),
-        message,
-        type
-      })
-      
-      // 自动滚动到最新日志
-      this.$nextTick(() => {
-        const logsContainer = document.querySelector('.logs')
-        if (logsContainer) {
-          logsContainer.scrollTop = logsContainer.scrollHeight
-        }
-      })
-    },
-    
-    formatTime(time) {
-      return time.toLocaleTimeString()
-    },
-    
-    onIframeLoad() {
-      console.log('游戏加载完成')
-      try {
-        const iframe = this.$refs.gameIframe
-        if (iframe && iframe.contentDocument) {
-          // 检查iframe内容是否正常加载
-          const doc = iframe.contentDocument
-          console.log('iframe文档标题:', doc.title)
-          console.log('iframe文档编码:', doc.characterSet)
-          
-          // 添加一些调试信息
-          if (doc.body) {
-            console.log('iframe内容长度:', doc.body.innerHTML.length)
-          }
-        }
-      } catch (error) {
-        console.warn('无法访问iframe内容（可能是跨域限制）:', error.message)
-      }
-    },
-    
-    onIframeError(event) {
-      console.error('iframe加载出错:', event)
-      this.addLog('游戏预览加载失败', 'error')
-    },
-    
-    async openGameInNewWindow() {
-      if (!this.gameHtml) return
-      
-      const newWindow = window.open('', '_blank')
-      if (newWindow) {
-        newWindow.document.write(this.gameHtml)
-        newWindow.document.close()
-        newWindow.focus()
-      }
-    },
-    
-    async showHtmlContent() {
-      if (!this.gameFiles || !this.gameFiles[this.activeFile]) return
-      
-      const content = this.gameFiles[this.activeFile]
-      const newWindow = window.open('', '_blank')
-      if (newWindow) {
-        newWindow.document.write(content)
-        newWindow.document.close()
-      }
-    }
+  } catch {
+    if (files === gameFiles.value) errorMessage.value = '游戏文件下载失败，请重试'
   }
 }
 </script>
@@ -793,13 +498,12 @@ ${Object.keys(this.gameFiles).map(name => `- ${name}`).join('\n')}
 
 .result-actions {
   display: flex;
+  flex-wrap: wrap;
   gap: 1rem;
 }
 
 .download-btn,
-.test-btn,
-.clear-btn,
-.debug-btn {
+.clear-btn {
   padding: 0.75rem 1.5rem;
   border: none;
   border-radius: 0.5rem;
@@ -813,46 +517,16 @@ ${Object.keys(this.gameFiles).map(name => `- ${name}`).join('\n')}
   color: white;
 }
 
-.test-btn {
-  background: linear-gradient(45deg, #339af0, #1c7ed6);
-  color: white;
-}
-
 .clear-btn {
   background: rgba(255, 255, 255, 0.2);
   color: white;
   border: 1px solid rgba(255, 255, 255, 0.3);
 }
 
-.debug-btn {
-  background: linear-gradient(45deg, #339af0, #1c7ed6);
-  color: white;
-}
-
 .download-btn:hover,
-.test-btn:hover,
-.clear-btn:hover,
-.debug-btn:hover {
+.clear-btn:hover {
   transform: translateY(-2px);
   box-shadow: 0 5px 15px rgba(0, 0, 0, 0.3);
-}
-
-.game-display {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 2rem;
-}
-
-@media (max-width: 768px) {
-  .game-display {
-    grid-template-columns: 1fr;
-  }
-}
-
-.preview-section h4,
-.code-section h4 {
-  margin-bottom: 1rem;
-  font-size: 1.2rem;
 }
 
 .game-frame {
@@ -863,21 +537,10 @@ ${Object.keys(this.gameFiles).map(name => `- ${name}`).join('\n')}
 }
 
 .game-iframe {
+  border: 0;
   width: 100%;
   height: 400px;
   display: block;
-}
-
-.preview-placeholder {
-  width: 100%;
-  height: 400px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  background: rgba(255, 255, 255, 0.1);
-  color: rgba(255, 255, 255, 0.7);
-  font-size: 1.2rem;
-  border-radius: 0.5rem;
 }
 
 .file-tabs {
@@ -888,6 +551,7 @@ ${Object.keys(this.gameFiles).map(name => `- ${name}`).join('\n')}
 }
 
 .file-tab {
+  overflow-wrap: anywhere;
   padding: 0.5rem 1rem;
   border: 1px solid rgba(255, 255, 255, 0.3);
   border-radius: 0.25rem;
@@ -933,4 +597,4 @@ ${Object.keys(this.gameFiles).map(name => `- ${name}`).join('\n')}
   cursor: pointer;
   margin-left: auto;
 }
-</style> 
+</style>
