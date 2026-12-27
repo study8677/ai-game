@@ -1,115 +1,111 @@
-#!/bin/bash
-
-# AI Game Generator 开发环境启动脚本
-
-echo "🚀 启动 AI Game Generator 开发环境..."
-
-# 项目根目录
-PROJECT_ROOT="$(cd "$(dirname "$0")" && pwd)"
-cd "$PROJECT_ROOT"
-
-# 检查Python虚拟环境
-if [ ! -d "python3.10-env" ]; then
-    echo "❌ Python虚拟环境不存在，请先运行安装脚本"
-    exit 1
-fi
-
-# 加载环境变量
-if [ -f "config.env" ]; then
-    export $(cat config.env | grep -v '^#' | xargs)
-    echo "✅ 已加载环境变量"
-fi
-
-# 创建日志目录
-mkdir -p logs
-
-# 函数：启动后端
-start_backend() {
-    echo "📚 启动后端服务 (端口 $BACKEND_PORT)..."
-    cd "$PROJECT_ROOT"
-    source python3.10-env/bin/activate
-    export PYTHONPATH="$PROJECT_ROOT":$PYTHONPATH
-    cd backend
-    nohup python -m uvicorn app:app --host 0.0.0.0 --port "$BACKEND_PORT" --reload > ../logs/backend.log 2>&1 &
-    BACKEND_PID=$!
-    echo "✅ 后端服务已启动 (PID: $BACKEND_PID)"
-    echo "📄 后端日志: logs/backend.log"
-    cd ..
-}
-
-# 函数：启动前端
-start_frontend() {
-    echo "🎨 启动前端服务 (端口 $FRONTEND_PORT)..."
-    cd "$PROJECT_ROOT/frontend"
-    if [ ! -d "node_modules" ]; then
-        echo "📦 安装前端依赖..."
-        npm install
-    fi
-    nohup npm run dev > ../logs/frontend.log 2>&1 &
-    FRONTEND_PID=$!
-    echo "✅ 前端服务已启动 (PID: $FRONTEND_PID)"
-    echo "📄 前端日志: logs/frontend.log"
-    cd ..
-}
-
-# 函数：健康检查
-health_check() {
-    echo "🔍 等待服务启动..."
-    sleep 5
-    
-    # 检查后端
-    if curl -s "http://localhost:$BACKEND_PORT/health" > /dev/null; then
-        echo "✅ 后端服务健康检查通过"
-    else
-        echo "❌ 后端服务健康检查失败"
-    fi
-    
-    # 检查前端
-    if curl -s "http://localhost:$FRONTEND_PORT" > /dev/null; then
-        echo "✅ 前端服务健康检查通过"
-    else
-        echo "❌ 前端服务健康检查失败"
-    fi
-}
-
-# 清理函数
+#!/usr/bin/env bash
+set -euo pipefail
+source "$(dirname -- "$0")/dev-common.sh"
+load_dev_config
+umask 077
+mkdir -p "$RUN" logs
+mkdir "$RUN/starting" || { echo "已有启动任务，请检查 .run/starting" >&2; exit 1; }
+started=()
+# Invoked by the EXIT trap, including interrupted startup.
+# shellcheck disable=SC2329
 cleanup() {
-    echo "🛑 正在停止服务..."
-    if [ ! -z "$BACKEND_PID" ]; then
-        kill $BACKEND_PID 2>/dev/null
+    local service
+    for service in ${started[@]+"${started[@]}"}; do
+        stop_service "$service" || true
+    done
+    rmdir "$RUN/starting"
+}
+trap 'cleanup' EXIT
+trap 'exit 130' INT TERM
+
+for service in backend frontend; do
+    if pid="$(read_pid "$service")" && kill -0 "$pid" 2>/dev/null; then
+        echo "$service PID $pid 正在运行，请检查 .run/$service.pid" >&2
+        exit 1
     fi
-    if [ ! -z "$FRONTEND_PID" ]; then
-        kill $FRONTEND_PID 2>/dev/null
+    if [[ -L "$RUN/$service.pid" ]]; then exit 1; fi
+done
+for tool in curl node ps; do
+    command -v "$tool" >/dev/null || { echo "缺少 $tool" >&2; exit 1; }
+done
+if [[ ! -f "$VITE" ]]; then
+    command -v npm >/dev/null || { echo "缺少 npm" >&2; exit 1; }
+fi
+if [[ -x .venv/bin/python ]]; then
+    python_bin="$PROJECT_ROOT/.venv/bin/python"
+elif [[ -n "${VIRTUAL_ENV:-}" && -x "$VIRTUAL_ENV/bin/python" ]]; then
+    python_bin="$VIRTUAL_ENV/bin/python"
+else
+    command -v python3 >/dev/null || { echo "缺少 python3" >&2; exit 1; }
+    python_bin="$PROJECT_ROOT/.venv/bin/python"
+    if command -v uv >/dev/null; then
+        uv venv --python "$(command -v python3)" .venv
+    else
+        python3 -m venv .venv
     fi
-    echo "✅ 服务已停止"
-    exit 0
+fi
+
+"$python_bin" - "$BACKEND_HOST" "$BACKEND_PORT" "$FRONTEND_PORT" <<'PY'
+import socket
+import sys
+for host, port in [(sys.argv[1], sys.argv[2]), ("127.0.0.1", sys.argv[3])]:
+    try:
+        with socket.socket() as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind((host, int(port)))
+    except OSError as error:
+        sys.exit(f"无法监听 {host}:{port} ({error})")
+PY
+
+backend_imports_ok() {
+    "$python_bin" -c 'import dotenv, fastapi, html5lib, httpx, openai, pydantic, tree_sitter, tree_sitter_javascript, uvicorn'
 }
 
-# 设置信号处理
-trap cleanup SIGINT SIGTERM
+# Keep the stamp with the selected environment, including an activated external venv.
+stamp="${python_bin%/bin/python}/.requirements.sha256"
+requirements_hash="$("$python_bin" -c '
+import hashlib, pathlib
+print(hashlib.sha256(pathlib.Path("backend/requirements.txt").read_bytes()).hexdigest())
+')"
+if [[ ! -f "$stamp" || "$(<"$stamp")" != "$requirements_hash" ]] || ! backend_imports_ok 2>/dev/null; then
+    if command -v uv >/dev/null; then
+        uv pip install --python "$python_bin" -r backend/requirements.txt
+    else
+        "$python_bin" -m pip install -r backend/requirements.txt
+    fi
+    backend_imports_ok
+    printf '%s\n' "$requirements_hash" > "$stamp"
+fi
+if [[ ! -f "$VITE" ]]; then
+    (cd frontend && unset DEEPSEEK_API_KEY && npm ci)
+fi
 
-# 启动服务
-start_backend
-start_frontend
+# Launch the actual servers directly, without npm or a reload supervisor.
+nohup "$python_bin" -m uvicorn backend.app:app --app-dir "$PROJECT_ROOT" --host "$BACKEND_HOST" \
+    --port "$BACKEND_PORT" --no-access-log >logs/backend.log 2>&1 </dev/null &
+echo "$!" > "$RUN/backend.pid"
+started+=(backend)
+(
+    cd frontend
+    unset DEEPSEEK_API_KEY
+    exec nohup node "$VITE" --host 127.0.0.1 --port "$FRONTEND_PORT" --strictPort
+) >logs/frontend.log 2>&1 </dev/null &
+echo "$!" > "$RUN/frontend.pid"
+started+=(frontend)
 
-# 健康检查
-health_check
-
-echo ""
-echo "🎉 AI Game Generator 开发环境已启动！"
-echo ""
-echo "📍 服务地址："
-echo "   🔗 前端: http://localhost:$FRONTEND_PORT"
-echo "   🔗 后端: http://localhost:$BACKEND_PORT"
-echo "   📊 后端健康检查: http://localhost:$BACKEND_PORT/health"
-echo ""
-echo "💡 使用说明："
-echo "   - 在前端界面输入游戏描述"
-echo "   - 点击'生成游戏'按钮"
-echo "   - 等待AI生成可玩的HTML5游戏"
-echo ""
-echo "⚠️  按 Ctrl+C 停止服务"
-echo ""
-
-# 保持脚本运行
-wait 
+deadline=$((SECONDS + STARTUP_TIMEOUT))
+while ((SECONDS < deadline)); do
+    if healthy frontend && healthy backend; then
+        echo "后端 $BACKEND_URL"
+        echo "前端 $FRONTEND_URL"
+        started=()
+        exit 0
+    fi
+    if ! kill -0 "$(read_pid backend)" 2>/dev/null || ! kill -0 "$(read_pid frontend)" 2>/dev/null; then
+        break
+    fi
+    sleep 0.3
+done
+echo "启动失败或健康检查超时，请检查 logs/ 下的日志" >&2
+tail -n 15 logs/backend.log logs/frontend.log >&2
+exit 1
